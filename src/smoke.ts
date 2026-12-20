@@ -5,6 +5,7 @@ import {
   fetchHyperliquidClearinghouse,
   fetchHyperliquidFunding,
   fetchHyperliquidL2Book,
+  isValidEvmAddress,
   streamHyperliquidAllMids,
 } from './exchanges.js';
 import { applyPriceUpdate, createAlert, createInitialState, evaluateAlerts } from './state.js';
@@ -87,6 +88,35 @@ async function main(): Promise<void> {
     stream?.close();
     check('6. live allMids update received and socket closed', Number(mids.BTC) > 0,
       `BTC=${mids.BTC} ETH=${mids.ETH} coins=${Object.keys(mids).length}`);
+  });
+
+  await step('7. exchange subset deduplication', async () => {
+    const subset = await compareTickers('ETH', ['hyperliquid', 'hyperliquid', 'binance']);
+    check(
+      '7. deduplicated exchange subset',
+      subset.tickers.length + subset.errors.length === 2 && subset.tickers.length === 2,
+      `returned=${subset.tickers.map((t) => t.exchange).join(',')}`,
+    );
+  });
+
+  await step('8. input validation guards', async () => {
+    let blankRejected = false;
+    try {
+      await compareTickers('   ');
+    } catch {
+      blankRejected = true;
+    }
+    let invalidAddressRejected = false;
+    try {
+      await fetchHyperliquidClearinghouse('not-an-evm-address');
+    } catch {
+      invalidAddressRejected = true;
+    }
+    check(
+      '8. input validation guards',
+      blankRejected && invalidAddressRejected && isValidEvmAddress(HLP_VAULT) && !isValidEvmAddress('0x123'),
+      'blank symbol + invalid EVM address rejected',
+    );
   });
 
   console.log(`\n${failures === 0 ? 'All checks passed' : `${failures} check(s) failed`}`);

@@ -5,6 +5,8 @@ import {
   fetchHyperliquidFunding,
   fetchHyperliquidL2Book,
   fetchHyperliquidMids,
+  isExchangeId,
+  isValidEvmAddress,
   normalizeBase,
 } from './exchanges.js';
 import {
@@ -16,16 +18,18 @@ import {
   MAX_SNAPSHOT_ROWS,
   normaliseWatchlist,
 } from './state.js';
-import type {
-  AlertDirection,
-  CompareTickersResult,
-  HyperliquidClearinghouseState,
-  HyperliquidFundingRow,
-  HyperliquidL2Book,
-  MarketAgentState,
-  PriceAlert,
-  TriggeredAlert,
-  WatchlistPrice,
+import {
+  ALL_EXCHANGES,
+  type AlertDirection,
+  type CompareTickersResult,
+  type ExchangeId,
+  type HyperliquidClearinghouseState,
+  type HyperliquidFundingRow,
+  type HyperliquidL2Book,
+  type MarketAgentState,
+  type PriceAlert,
+  type TriggeredAlert,
+  type WatchlistPrice,
 } from './types.js';
 
 export interface Env {
@@ -48,12 +52,65 @@ export interface SnapshotRow {
   captured_at: string;
 }
 
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'HttpError';
+  }
+}
+
 function json(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: { 'cache-control': 'no-store' } });
 }
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function parsePositiveIntParam(
+  raw: string | null,
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === null || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+    throw new HttpError(400, `${name} must be an integer between ${min} and ${max}`);
+  }
+  return parsed;
+}
+
+function parseExchangesParam(raw: string | null): ExchangeId[] | undefined {
+  if (raw === null || raw.trim() === '') return undefined;
+  const values = raw
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter((item) => item.length > 0);
+  if (values.length === 0) return undefined;
+  const parsed: ExchangeId[] = [];
+  for (const item of values) {
+    if (!isExchangeId(item)) {
+      throw new HttpError(
+        400,
+        `Unknown exchange "${item}". Supported: ${ALL_EXCHANGES.join(', ')}`,
+      );
+    }
+    parsed.push(item);
+  }
+  return Array.from(new Set(parsed));
+}
+
+async function readJsonBody<T>(request: Request): Promise<T> {
+  try {
+    return (await request.json()) as T;
+  } catch {
+    throw new HttpError(400, 'Request body must be valid JSON');
+  }
 }
 
 /**
@@ -85,8 +142,8 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
   // Market data
 
   @callable({ description: 'Best bid/ask snapshot for a coin across all 10 exchanges' })
-  async getPrices(symbol = 'BTC'): Promise<CompareTickersResult> {
-    return compareTickers(symbol);
+  async getPrices(symbol = 'BTC', exchanges?: ExchangeId[]): Promise<CompareTickersResult> {
+    return compareTickers(symbol, exchanges);
   }
 
   @callable({ description: 'Hyperliquid perpetual funding rates with mark and oracle prices' })
@@ -107,8 +164,10 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
   @callable({ description: 'Recent persisted price and funding snapshots for a coin' })
   getSnapshots(coin: string, limit = 100): SnapshotRow[] {
     const base = normalizeBase(coin);
+    if (!base) throw new Error('Coin is required');
+    const safeLimit = Number.isFinite(limit) ? Math.min(1000, Math.max(1, Math.trunc(limit))) : 100;
     return this.sql<SnapshotRow>`SELECT coin, mid_price, mark_price, funding_rate_1h, captured_at
-      FROM snapshots WHERE coin = ${base} ORDER BY id DESC LIMIT ${Math.min(limit, 1000)}`;
+      FROM snapshots WHERE coin = ${base} ORDER BY id DESC LIMIT ${safeLimit}`;
   }
 
   // Watchlist
@@ -116,6 +175,9 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
   @callable({ description: 'Replace the watchlist used by scheduled polling' })
   setWatchlist(coins: string[]): string[] {
     const watchlist = normaliseWatchlist(coins);
+    if (watchlist.length === 0) {
+      throw new Error('Watchlist must contain at least one valid coin');
+    }
     const now = new Date().toISOString();
     this.sql`DELETE FROM watchlist`;
     for (const coin of watchlist) {
@@ -166,6 +228,9 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
 
   @callable({ description: 'Start recurring watchlist polling (seconds, minimum 10)' })
   async startPolling(intervalSeconds = 60): Promise<{ scheduleId: string; intervalSeconds: number }> {
+    if (!Number.isFinite(intervalSeconds) || intervalSeconds <= 0) {
+      throw new Error('intervalSeconds must be a positive number');
+    }
     await this.stopPolling();
     const seconds = Math.max(10, Math.round(intervalSeconds));
     const schedule = await this.scheduleEvery(seconds, 'pollMarkets');
@@ -234,53 +299,122 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
       switch (segment) {
         case 'health':
           return json({ ok: true, state: this.state });
-        case 'prices':
-          return json(await this.getPrices(q.get('symbol') ?? 'BTC'));
-        case 'funding': {
-          const coins = q.get('coins')?.split(',').filter(Boolean);
-          return json(await this.getHyperliquidFunding(coins, Number(q.get('limit') ?? 10)));
+        case 'prices': {
+          const symbol = q.get('symbol') ?? 'BTC';
+          if (!normalizeBase(symbol)) {
+            throw new HttpError(400, 'symbol must not be empty');
+          }
+          const exchanges = parseExchangesParam(q.get('exchanges'));
+          return json(await this.getPrices(symbol, exchanges));
         }
-        case 'orderbook':
-          return json(await this.getOrderbook(q.get('coin') ?? 'ETH', Number(q.get('depth') ?? 10)));
+        case 'funding': {
+          const coins = q.get('coins')?.split(',').map((c) => c.trim()).filter(Boolean);
+          const limit = parsePositiveIntParam(q.get('limit'), 'limit', 10, 1, 200);
+          return json(await this.getHyperliquidFunding(coins, limit));
+        }
+        case 'orderbook': {
+          const coin = q.get('coin') ?? 'ETH';
+          if (!normalizeBase(coin)) {
+            throw new HttpError(400, 'coin must not be empty');
+          }
+          const depth = parsePositiveIntParam(q.get('depth'), 'depth', 10, 1, 100);
+          return json(await this.getOrderbook(coin, depth));
+        }
         case 'positions': {
           const address = q.get('address');
-          if (!address) return json({ error: 'address is required' }, 400);
+          if (!address) throw new HttpError(400, 'address is required');
+          if (!isValidEvmAddress(address)) {
+            throw new HttpError(400, `Invalid EVM address: ${address}`);
+          }
           return json(await this.getPositions(address));
+        }
+        case 'watchlist': {
+          if (request.method === 'PUT' || request.method === 'POST') {
+            const body = await readJsonBody<{ coins?: unknown }>(request);
+            if (!Array.isArray(body.coins) || !body.coins.every((c) => typeof c === 'string')) {
+              throw new HttpError(400, 'coins must be an array of coin symbols');
+            }
+            try {
+              return json({ watchlist: this.setWatchlist(body.coins) });
+            } catch (err) {
+              throw new HttpError(400, errorMessage(err));
+            }
+          }
+          return json({ watchlist: this.getWatchlist() });
         }
         case 'alerts': {
           if (request.method === 'POST') {
-            const body: { coin?: string; direction?: string; targetPrice?: number } = await request.json();
-            if (!body.coin || !body.direction || !isAlertDirection(body.direction)) {
-              return json({ error: 'coin and direction ("above" or "below") are required' }, 400);
+            const body = await readJsonBody<{
+              coin?: unknown;
+              direction?: unknown;
+              targetPrice?: unknown;
+            }>(request);
+            if (
+              typeof body.coin !== 'string' ||
+              typeof body.direction !== 'string' ||
+              !isAlertDirection(body.direction)
+            ) {
+              throw new HttpError(400, 'coin and direction ("above" or "below") are required');
             }
-            return json(this.addAlert(body.coin, body.direction, Number(body.targetPrice)), 201);
+            const targetPrice = Number(body.targetPrice);
+            if (!Number.isFinite(targetPrice) || targetPrice <= 0) {
+              throw new HttpError(400, 'targetPrice must be a positive number');
+            }
+            try {
+              return json(this.addAlert(body.coin, body.direction, targetPrice), 201);
+            } catch (err) {
+              throw new HttpError(400, errorMessage(err));
+            }
           }
           if (request.method === 'DELETE') {
             const id = q.get('id');
-            if (!id) return json({ error: 'id is required' }, 400);
+            if (!id) throw new HttpError(400, 'id is required');
             return json({ removed: this.removeAlert(id) });
           }
           return json(this.listAlerts());
         }
-        case 'snapshots':
-          return json(this.getSnapshots(q.get('coin') ?? 'BTC', Number(q.get('limit') ?? 100)));
+        case 'snapshots': {
+          const coin = q.get('coin') ?? 'BTC';
+          if (!normalizeBase(coin)) {
+            throw new HttpError(400, 'coin must not be empty');
+          }
+          const limit = parsePositiveIntParam(q.get('limit'), 'limit', 100, 1, 1000);
+          return json(this.getSnapshots(coin, limit));
+        }
         case 'polling': {
           if (request.method === 'POST') {
-            return json(await this.startPolling(Number(q.get('interval') ?? 60)), 201);
+            const interval = parsePositiveIntParam(q.get('interval'), 'interval', 60, 10, 86_400);
+            return json(await this.startPolling(interval), 201);
           }
           if (request.method === 'DELETE') return json({ cancelled: await this.stopPolling() });
-          return json({ intervalSeconds: this.state.pollingIntervalSeconds, watchlist: this.getWatchlist() });
+          return json({
+            intervalSeconds: this.state.pollingIntervalSeconds,
+            watchlist: this.getWatchlist(),
+          });
         }
         default:
           return json(
             {
               error: 'Not found',
-              routes: ['health', 'prices', 'funding', 'orderbook', 'positions', 'alerts', 'snapshots', 'polling'],
+              routes: [
+                'health',
+                'prices',
+                'funding',
+                'orderbook',
+                'positions',
+                'watchlist',
+                'alerts',
+                'snapshots',
+                'polling',
+              ],
             },
             404,
           );
       }
     } catch (err) {
+      if (err instanceof HttpError) {
+        return json({ error: err.message }, err.status);
+      }
       return json({ error: errorMessage(err) }, 502);
     }
   }
@@ -289,6 +423,12 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const routed = await routeAgentRequest(request, env);
-    return routed ?? Response.json({ error: 'Not found. Use /agents/crypto-market-agent/<name>/<route>' }, { status: 404 });
+    return (
+      routed ??
+      Response.json(
+        { error: 'Not found. Use /agents/crypto-market-agent/<name>/<route>' },
+        { status: 404 },
+      )
+    );
   },
 } satisfies ExportedHandler<Env>;

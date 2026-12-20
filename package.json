@@ -1,23 +1,39 @@
 {
   "name": "crypto-cloudflare-agent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Stateful Cloudflare Agents SDK crypto market data agent across 10 exchanges, with Hyperliquid funding, order book, vault state and live allMids streaming.",
+  "author": "harbourlark",
   "type": "module",
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm run build",
     "smoke": "tsc && node dist/smoke.js",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"
   },
   "keywords": [
     "cloudflare-agents",
+    "cloudflare-agents-sdk",
     "cloudflare-workers",
     "durable-objects",
     "hyperliquid",
+    "hyperliquid-api",
+    "hyperliquid-sdk",
+    "hyperliquid-typescript-sdk",
+    "binance-api",
+    "binance-typescript-sdk",
+    "crypto-exchange-api",
     "crypto",
     "market-data",
     "typescript",
@@ -55,7 +71,12 @@
     "wrangler": "^4.56.0"
   },
   "files": [
-    "dist"
+    "dist",
+    "examples",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "CHANGELOG.md"
   ],
   "repository": {
     "type": "git",

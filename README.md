@@ -1,134 +1,161 @@
 # crypto-cloudflare-agent
 
-A stateful crypto market data agent for Cloudflare Workers, built on the [Cloudflare Agents SDK](https://developers.cloudflare.com/agents/) and the Siebly TypeScript SDKs. It covers 10 exchanges, with Hyperliquid as the main real-time perpetuals venue.
+[![CI](https://github.com/harbourlark/crypto-cloudflare-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/harbourlark/crypto-cloudflare-agent/actions/workflows/ci.yml)
+[![Node](https://img.shields.io/badge/node-%3E%3D20-339933)](https://nodejs.org/)
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20Agents%20SDK-F38020)](https://developers.cloudflare.com/agents/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6)](https://www.typescriptlang.org/)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](./LICENSE)
 
-Each agent instance is a Durable Object with its own SQLite database. It keeps a watchlist, one-shot price alerts and a history of price and funding snapshots, polls on a schedule, and pushes state to connected clients over WebSocket. The same methods are available as typed RPC calls and as plain JSON over HTTP.
+A stateful crypto market data agent for Cloudflare Workers, built on the [Cloudflare Agents SDK](https://developers.cloudflare.com/agents/) and the [Siebly](https://siebly.io) TypeScript SDKs. Each named agent instance runs inside a Durable Object with its own embedded SQLite database for watchlists, one-shot price alerts, scheduled polling, and historical price/funding snapshots across all 10 active exchanges, with Hyperliquid as the primary real-time perpetuals venue.
 
-Every exchange call goes through the official Siebly SDKs, so there are no hand-written REST requests, signing code or hardcoded endpoints to maintain. Docs for all of them live at [docs.siebly.com](https://docs.siebly.com/), and the Hyperliquid guide is at [docs.siebly.com/hyperliquid](https://docs.siebly.com/hyperliquid/).
+## Architecture
 
-## Features
+```text
+  HTTP / WebSocket RPC client (AgentClient, curl, browser, AI agent)
+                                |
+                                v
+                 Cloudflare Worker (src/agent.ts)
+                  routeAgentRequest(request, env)
+                                |
+                                v
+         Durable Object: CryptoMarketAgent (per named instance)
+          +--------------------------------------------------+
+          |  SQLite tables: watchlist | alerts | snapshots   |
+          |  State broadcast: this.setState(...)             |
+          |  Scheduler: scheduleEvery(seconds, 'pollMarkets')|
+          +--------------------------------------------------+
+                                |
+            Shared Siebly REST clients (cache: 'no-store')
+                                |
+   +----------------------------+----------------------------+
+   |                                                         |
+   v                                                         v
+Hyperliquid (@siebly/hyperliquid-api)       9 Spot Exchanges (Siebly SDKs)
+- allMids, perp funding, L2 book            - Binance, Bybit, OKX, Bitget,
+- clearinghouse/vault state, WS stream        KuCoin, Gate.io, Coinbase,
+                                              Kraken, HTX
+```
 
-- Best bid/ask snapshot for any coin across Hyperliquid, Binance, Bybit, OKX, Bitget, KuCoin, Gate.io, Coinbase, Kraken and HTX
-- Hyperliquid perpetual funding rates, mark, oracle and mid prices, open interest and 24h volume
-- Hyperliquid L2 order book depth
-- Read-only Hyperliquid clearinghouse state for any wallet or vault (for example the HLP vault)
-- Live Hyperliquid `allMids` WebSocket helper
-- Durable SQLite tables for watchlist, alerts and snapshots (`this.sql`)
-- Recurring polling with `this.scheduleEvery`, alert evaluation and state broadcast with `this.setState`
-- `@callable()` RPC methods plus JSON HTTP routes via `routeAgentRequest`
-- Zero-credential live smoke test that runs in plain Node
-
-## Quickstart
+## Quick start
 
 ```bash
 git clone https://github.com/harbourlark/crypto-cloudflare-agent.git
 cd crypto-cloudflare-agent
 npm install
-
-# live mainnet checks, no Cloudflare account or API keys needed
-npm run smoke
-
-# run the Worker and Durable Object locally
-npx wrangler dev
-
-# deploy to your Cloudflare account
-npx wrangler deploy
 ```
 
-With `wrangler dev` running, try:
+### 1. Run the live mainnet smoke test (Node, zero API keys)
 
 ```bash
-B=http://localhost:8787/agents/crypto-market-agent/demo
-curl "$B/prices?symbol=BTC"
-curl "$B/funding?coins=BTC,ETH,HYPE"
-curl "$B/orderbook?coin=ETH&depth=10"
-curl -X POST "$B/alerts" -H 'content-type: application/json' \
-  -d '{"coin":"BTC","direction":"above","targetPrice":100000}'
-curl -X POST "$B/polling?interval=60"
-curl "$B/health"
+npm run smoke
 ```
 
-`demo` is the instance name. Any name gives you a separate agent with its own database, so one agent per user, desk or strategy works well.
+This runs 8 live mainnet checks against all 10 exchanges, Hyperliquid funding, L2 depth, the HLP vault clearinghouse state, the live `allMids` WebSocket stream, exchange subset deduplication, and input validation guards.
 
-## API
+### 2. Run locally with Wrangler
 
-| RPC method (`@callable`) | HTTP route | Description |
-| --- | --- | --- |
-| `getPrices(symbol)` | `GET /prices?symbol=BTC` | Best bid/ask, mid and spread across all 10 exchanges |
-| `getHyperliquidFunding(coins?, limit?)` | `GET /funding?coins=BTC,ETH&limit=10` | Funding rates, mark and oracle prices |
-| `getOrderbook(coin, depth?)` | `GET /orderbook?coin=ETH&depth=10` | Hyperliquid L2 book |
-| `getPositions(address)` | `GET /positions?address=0x...` | Clearinghouse state for a wallet or vault |
-| `getSnapshots(coin, limit?)` | `GET /snapshots?coin=BTC` | Persisted price and funding history |
-| `addAlert(coin, direction, targetPrice)` | `POST /alerts` | One-shot alert, `above` or `below` |
-| `listAlerts()` | `GET /alerts` | Active alerts |
-| `removeAlert(id)` | `DELETE /alerts?id=...` | Remove an alert |
-| `setWatchlist(coins)` / `getWatchlist()` | `GET /polling` | Coins refreshed by polling |
-| `startPolling(intervalSeconds)` | `POST /polling?interval=60` | Start recurring refresh (minimum 10s) |
-| `stopPolling()` | `DELETE /polling` | Cancel polling |
-| | `GET /health` | Current agent state |
-
-HTTP routes live under `/agents/crypto-market-agent/<name>/`.
-
-From a browser or another Worker, the RPC methods can be called over WebSocket with the `agents` client:
-
-```ts
-import { AgentClient } from 'agents/client';
-
-const agent = new AgentClient({ agent: 'crypto-market-agent', name: 'demo', host: 'localhost:8787' });
-agent.onStateUpdate = (state) => console.log(state.prices, state.lastTriggered);
-
-const funding = await agent.call('getHyperliquidFunding', [['BTC', 'ETH']]);
-await agent.call('addAlert', ['ETH', 'below', 1500]);
-await agent.call('startPolling', [30]);
+```bash
+npm run dev
 ```
 
-## Architecture
+Wrangler serves the Durable Object locally on `http://localhost:8787`. Test routes directly against any named instance (for example `desk-1`):
 
-```
-src/
-  exchanges.ts  Siebly SDK clients: multi-exchange tickers, Hyperliquid funding, L2 book,
-                clearinghouse state, allMids WebSocket
-  state.ts      Pure helpers: initial state, alert creation and evaluation, state updates
-  agent.ts      CryptoMarketAgent (Agent<Env, MarketAgentState>), SQLite tables, @callable
-                methods, scheduled polling, onRequest routes, default Worker fetch handler
-  types.ts      Shared exchange, alert and state types
-  index.ts      Barrel export
-  smoke.ts      Live mainnet smoke test for Node
-wrangler.jsonc  Worker, Durable Object binding and SQLite migration
+```bash
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/health"
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/prices?symbol=BTC"
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/prices?symbol=ETH&exchanges=hyperliquid,binance,okx"
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/funding?coins=BTC,ETH,SOL,HYPE&limit=4"
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/orderbook?coin=ETH&depth=10"
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/positions?address=0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"
 ```
 
-The flow on each scheduled tick:
+### 3. Deploy to Cloudflare Workers
 
-1. Read the watchlist from SQLite
-2. Fetch Hyperliquid mids and funding through `@siebly/hyperliquid-api`
-3. Insert a snapshot row per coin and trim old rows
-4. Evaluate alerts against the mids, delete the ones that fired
-5. `setState` with fresh prices and triggered alerts, which syncs to every connected client
+```bash
+npm run deploy
+```
 
-### Running the SDKs inside Workers
+## HTTP API reference
 
-The Siebly REST clients run unchanged in workerd with `nodejs_compat`. Their HTTP layer uses `fetch` there, and workerd only accepts the `no-store` cache mode, so `exchanges.ts` passes `{ fetchOptions: { cache: 'no-store' } }` as the request options for every client. The same code path is used by the Node smoke test.
+All routes are mounted under `/agents/crypto-market-agent/<instance-name>/`. Invalid query parameters or JSON payloads return `400 Bad Request`; upstream exchange failures return `502 Bad Gateway`.
 
-## SDKs used
+| Method | Route | Query / JSON body | Description |
+| --- | --- | --- | --- |
+| `GET` | `/health` | none | Current agent state, watchlist, polling status, and last update |
+| `GET` | `/prices` | `?symbol=BTC&exchanges=hyperliquid,binance` | Best bid/ask, mid price, spread (bps), and latency across exchanges |
+| `GET` | `/funding` | `?coins=BTC,ETH,SOL&limit=10` | Hyperliquid perpetual funding rates, mark/oracle prices, OI, 24h volume |
+| `GET` | `/orderbook` | `?coin=ETH&depth=10` | Hyperliquid L2 order book depth (1 to 100 levels) |
+| `GET` | `/positions` | `?address=0x...` | Read-only Hyperliquid clearinghouse equity, margin, and open positions |
+| `GET` | `/watchlist` | none | Current watchlist stored in SQLite |
+| `PUT` | `/watchlist` | `{ "coins": ["BTC", "ETH", "SOL"] }` | Replace the watchlist used by scheduled polling |
+| `GET` | `/alerts` | none | List active one-shot price alerts |
+| `POST` | `/alerts` | `{ "coin": "BTC", "direction": "above", "targetPrice": 120000 }` | Create a one-shot price alert evaluated against Hyperliquid mids |
+| `DELETE` | `/alerts` | `?id=<alert-id>` | Remove an active price alert |
+| `GET` | `/snapshots` | `?coin=BTC&limit=100` | Recent persisted price and funding snapshots (up to 1000 rows) |
+| `GET` | `/polling` | none | Current polling interval and watchlist |
+| `POST` | `/polling` | `?interval=60` | Start recurring polling (10 to 86400 seconds) |
+| `DELETE` | `/polling` | none | Stop recurring polling |
 
-| Exchange | Package | Repository |
-| --- | --- | --- |
-| Hyperliquid | [`@siebly/hyperliquid-api`](https://www.npmjs.com/package/@siebly/hyperliquid-api) | [sieblyio/hyperliquid-api](https://github.com/sieblyio/hyperliquid-api) |
-| Binance | [`binance`](https://www.npmjs.com/package/binance) | [sieblyio/binance](https://github.com/sieblyio/binance) |
-| Bybit | [`bybit-api`](https://www.npmjs.com/package/bybit-api) | [sieblyio/bybit-api](https://github.com/sieblyio/bybit-api) |
-| OKX | [`okx-api`](https://www.npmjs.com/package/okx-api) | [sieblyio/okx-api](https://github.com/sieblyio/okx-api) |
-| Bitget | [`bitget-api`](https://www.npmjs.com/package/bitget-api) | [sieblyio/bitget-api](https://github.com/sieblyio/bitget-api) |
-| KuCoin | [`kucoin-api`](https://www.npmjs.com/package/kucoin-api) | [sieblyio/kucoin-api](https://github.com/sieblyio/kucoin-api) |
-| Gate.io | [`gateio-api`](https://www.npmjs.com/package/gateio-api) | [sieblyio/gateio-api](https://github.com/sieblyio/gateio-api) |
-| Coinbase | [`coinbase-api`](https://www.npmjs.com/package/coinbase-api) | [sieblyio/coinbase-api](https://github.com/sieblyio/coinbase-api) |
-| Kraken | [`@siebly/kraken-api`](https://www.npmjs.com/package/@siebly/kraken-api) | [sieblyio/kraken-api](https://github.com/sieblyio/kraken-api) |
-| HTX | [`@siebly/htx-api`](https://www.npmjs.com/package/@siebly/htx-api) | [sieblyio/htx-api](https://github.com/sieblyio/htx-api) |
+See [`examples/client.ts`](./examples/client.ts) for a complete runnable script exercising prices, funding, watchlist updates, polling, and alerts.
 
-More about the SDKs at [siebly.io](https://siebly.io) and [siebly.com](https://siebly.com).
+## WebSocket RPC (`@callable` methods)
 
-## Extending to trading
+Every method on `CryptoMarketAgent` decorated with `@callable()` can be invoked directly over WebSockets from `AgentClient` or `useAgent` in the Cloudflare Agents SDK:
 
-Everything here is public market data, so no keys are needed. The same SDK clients also cover authenticated trading and account endpoints. If you add them, keep secrets in Wrangler secrets (`npx wrangler secret put`), use dedicated Hyperliquid API (agent) wallets rather than your main wallet key, and for exchange API keys always set strict IP whitelists and grant only the minimum permissions the agent needs.
+- `getPrices(symbol?, exchanges?)`
+- `getHyperliquidFunding(coins?, limit?)`
+- `getOrderbook(coin?, depth?)`
+- `getPositions(address)`
+- `getSnapshots(coin, limit?)`
+- `setWatchlist(coins)` / `getWatchlist()`
+- `addAlert(coin, direction, targetPrice)` / `listAlerts()` / `removeAlert(id)`
+- `startPolling(intervalSeconds?)` / `stopPolling()`
+
+State changes from `pollMarkets()` are broadcast automatically to every connected WebSocket client via `this.setState(...)`.
+
+## Supported exchanges and Siebly SDKs
+
+All 10 active [Siebly](https://siebly.com) exchange SDKs are wired in with zero hardcoded exchange URLs. Documentation lives at [docs.siebly.com](https://docs.siebly.com/) and [docs.siebly.com/hyperliquid/](https://docs.siebly.com/hyperliquid/).
+
+| Exchange | Market format | npm package | GitHub repository | Docs |
+| --- | --- | --- | --- | --- |
+| Hyperliquid | `BTC-PERP` | [`@siebly/hyperliquid-api`](https://www.npmjs.com/package/@siebly/hyperliquid-api) | [sieblyio/hyperliquid-api](https://github.com/sieblyio/hyperliquid-api) | [Hyperliquid docs](https://docs.siebly.com/hyperliquid/) |
+| Binance | `BTCUSDT` | [`binance`](https://www.npmjs.com/package/binance) | [sieblyio/binance](https://github.com/sieblyio/binance) | [Docs](https://docs.siebly.com/) |
+| Bybit | `BTCUSDT` | [`bybit-api`](https://www.npmjs.com/package/bybit-api) | [sieblyio/bybit-api](https://github.com/sieblyio/bybit-api) | [Docs](https://docs.siebly.com/) |
+| OKX | `BTC-USDT` | [`okx-api`](https://www.npmjs.com/package/okx-api) | [sieblyio/okx-api](https://github.com/sieblyio/okx-api) | [Docs](https://docs.siebly.com/) |
+| Bitget | `BTCUSDT` | [`bitget-api`](https://www.npmjs.com/package/bitget-api) | [sieblyio/bitget-api](https://github.com/sieblyio/bitget-api) | [Docs](https://docs.siebly.com/) |
+| KuCoin | `BTC-USDT` | [`kucoin-api`](https://www.npmjs.com/package/kucoin-api) | [sieblyio/kucoin-api](https://github.com/sieblyio/kucoin-api) | [Docs](https://docs.siebly.com/) |
+| Gate.io | `BTC_USDT` | [`gateio-api`](https://www.npmjs.com/package/gateio-api) | [sieblyio/gateio-api](https://github.com/sieblyio/gateio-api) | [Docs](https://docs.siebly.com/) |
+| Coinbase | `BTC-USD` | [`coinbase-api`](https://www.npmjs.com/package/coinbase-api) | [sieblyio/coinbase-api](https://github.com/sieblyio/coinbase-api) | [Docs](https://docs.siebly.com/) |
+| Kraken | `XBTUSD` | [`@siebly/kraken-api`](https://www.npmjs.com/package/@siebly/kraken-api) | [sieblyio/kraken-api](https://github.com/sieblyio/kraken-api) | [Docs](https://docs.siebly.com/) |
+| HTX | `btcusdt` | [`@siebly/htx-api`](https://www.npmjs.com/package/@siebly/htx-api) | [sieblyio/htx-api](https://github.com/sieblyio/htx-api) | [Docs](https://docs.siebly.com/) |
+
+## Security and extending to trading
+
+Out of the box, every route in this agent uses public market data and read-only clearinghouse endpoints, so no API keys or private keys are needed.
+
+If you extend the agent with authenticated order placement or account endpoints:
+
+- Store credentials exclusively in Wrangler secrets (`npx wrangler secret put`), never in `wrangler.jsonc` or source files.
+- For Hyperliquid, use a dedicated API (agent) wallet rather than your main wallet private key.
+- For exchange API keys, always configure strict IP whitelists where supported and grant only the minimum permissions required for the agent's capabilities (for example, disable withdrawal permissions).
+- Protect your Worker routes with authentication (such as Cloudflare Access or bearer token checks in `fetch`) before exposing any authenticated actions.
+
+## Troubleshooting
+
+- **`workerd` cache mode errors**: Cloudflare Workers only accepts `cache: 'no-store'` on `fetch`. Every Siebly client in `src/exchanges.ts` passes `{ fetchOptions: { cache: 'no-store' } }` so the exact same code runs in both Node and Workers.
+- **`nodejs_compat` flag**: Keep `"compatibility_flags": ["nodejs_compat"]` enabled in `wrangler.jsonc` so Node built-ins used by dependencies resolve cleanly inside Workers.
+- **SQLite migration on first deploy**: `wrangler.jsonc` includes `"new_sqlite_classes": ["CryptoMarketAgent"]` under `migrations`. Keep that tag intact when deploying to a new Cloudflare account.
+
+## Related projects
+
+- [hyperliquid-api-mcp](https://github.com/harbourlark/hyperliquid-api-mcp): Hyperliquid MCP server for Claude, Cursor, and Windsurf
+- [crypto-exchange-mcp-server](https://github.com/harbourlark/crypto-exchange-mcp-server): Multi-exchange MCP server across all 10 Siebly SDKs
+- [crypto-ai-sdk-tools](https://github.com/harbourlark/crypto-ai-sdk-tools): Typed Vercel AI SDK tools for crypto market data across 10 exchanges
+- [hyperliquid-cli](https://github.com/harbourlark/hyperliquid-cli): Terminal CLI for Hyperliquid perpetuals and vaults
+- [tradingview-crypto-webhook](https://github.com/harbourlark/tradingview-crypto-webhook): Self-hosted TradingView alert webhook server across 10 exchanges
+
+More on the underlying TypeScript SDKs at [siebly.io](https://siebly.io), [siebly.com](https://siebly.com), and [docs.siebly.com](https://docs.siebly.com/).
 
 ## Licence
 
