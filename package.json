@@ -1,0 +1,68 @@
+{
+  "name": "crypto-cloudflare-agent",
+  "version": "0.1.0",
+  "description": "Stateful Cloudflare Agents SDK crypto market data agent across 10 exchanges, with Hyperliquid funding, order book, vault state and live allMids streaming.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "smoke": "tsc && node dist/smoke.js",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "keywords": [
+    "cloudflare-agents",
+    "cloudflare-workers",
+    "durable-objects",
+    "hyperliquid",
+    "crypto",
+    "market-data",
+    "typescript",
+    "binance",
+    "bybit",
+    "okx",
+    "bitget",
+    "kucoin",
+    "gateio",
+    "coinbase",
+    "kraken",
+    "htx"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@siebly/htx-api": "^1.1.0",
+    "@siebly/hyperliquid-api": "^1.0.5",
+    "@siebly/kraken-api": "^1.2.0",
+    "agents": "^0.37.1",
+    "binance": "^3.7.0",
+    "bitget-api": "^3.3.0",
+    "bybit-api": "^4.9.0",
+    "coinbase-api": "^1.4.0",
+    "gateio-api": "^1.7.0",
+    "kucoin-api": "^2.7.0",
+    "okx-api": "^3.2.11",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0",
+    "wrangler": "^4.56.0"
+  },
+  "files": [
+    "dist"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/harbourlark/crypto-cloudflare-agent.git"
+  },
+  "homepage": "https://github.com/harbourlark/crypto-cloudflare-agent#readme",
+  "bugs": {
+    "url": "https://github.com/harbourlark/crypto-cloudflare-agent/issues"
+  }
+}
