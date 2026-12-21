@@ -1,6 +1,6 @@
 {
   "name": "crypto-cloudflare-agent",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Stateful Cloudflare Agents SDK crypto market data agent across 10 exchanges, with Hyperliquid funding, order book, vault state and live allMids streaming.",
   "author": "harbourlark",
   "type": "module",
@@ -17,10 +17,11 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "npm run typecheck && npm run build",
+    "prepublishOnly": "npm run typecheck && npm test",
     "smoke": "tsc && node dist/smoke.js",
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "test": "npm run build && node --test test/*.test.mjs"
   },
   "keywords": [
     "cloudflare-agents",

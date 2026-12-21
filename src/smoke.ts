@@ -8,6 +8,11 @@ import {
   isValidEvmAddress,
   streamHyperliquidAllMids,
 } from './exchanges.js';
+import {
+  computeOrderBookImbalance,
+  rankFundingExtremes,
+  summariseCrossExchangeSpread,
+} from './analytics.js';
 import { applyPriceUpdate, createAlert, createInitialState, evaluateAlerts } from './state.js';
 
 const HLP_VAULT = '0xdfc24b077bc1425ad1dea75bcb6f8158e10df303';
@@ -116,6 +121,27 @@ async function main(): Promise<void> {
       '8. input validation guards',
       blankRejected && invalidAddressRejected && isValidEvmAddress(HLP_VAULT) && !isValidEvmAddress('0x123'),
       'blank symbol + invalid EVM address rejected',
+    );
+  });
+
+  await step('9. analytics helpers (spread, funding extremes, L2 imbalance)', async () => {
+    const [compared, fundingRows, book] = await Promise.all([
+      compareTickers('BTC', ['hyperliquid', 'binance', 'okx']),
+      fetchHyperliquidFunding(undefined, 50),
+      fetchHyperliquidL2Book('ETH', 10),
+    ]);
+    const spread = summariseCrossExchangeSpread(compared);
+    const extremes = rankFundingExtremes(fundingRows, { minDayVolumeUsd: 1_000_000, limit: 3 });
+    const imbalance = computeOrderBookImbalance(book, 10);
+    check(
+      '9. analytics helpers on live mainnet data',
+      spread.venueCount === 3 &&
+        spread.bestBidVenue !== null &&
+        spread.crossVenueDispersionBps !== null &&
+        extremes.qualifiedCount > 0 &&
+        imbalance.levelsUsed > 0 &&
+        imbalance.weightedMidPrice !== null,
+      `venues=${spread.venueCount} dispersion=${spread.crossVenueDispersionBps}bps qualified=${extremes.qualifiedCount} imb=${imbalance.imbalanceRatio}`,
     );
   });
 

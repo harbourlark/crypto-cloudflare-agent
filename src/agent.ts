@@ -10,6 +10,11 @@ import {
   normalizeBase,
 } from './exchanges.js';
 import {
+  computeOrderBookImbalance,
+  rankFundingExtremes,
+  summariseCrossExchangeSpread,
+} from './analytics.js';
+import {
   applyPriceUpdate,
   createAlert,
   createInitialState,
@@ -22,11 +27,14 @@ import {
   ALL_EXCHANGES,
   type AlertDirection,
   type CompareTickersResult,
+  type CrossExchangeSpreadSummary,
+  type FundingExtremesSummary,
   type ExchangeId,
   type HyperliquidClearinghouseState,
   type HyperliquidFundingRow,
   type HyperliquidL2Book,
   type MarketAgentState,
+  type OrderBookImbalance,
   type PriceAlert,
   type TriggeredAlert,
   type WatchlistPrice,
@@ -81,6 +89,20 @@ function parsePositiveIntParam(
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
     throw new HttpError(400, `${name} must be an integer between ${min} and ${max}`);
+  }
+  return parsed;
+}
+
+function parseNonNegativeNumberParam(
+  raw: string | null,
+  name: string,
+  fallback: number,
+  max: number,
+): number {
+  if (raw === null || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > max) {
+    throw new HttpError(400, `${name} must be a number between 0 and ${max}`);
   }
   return parsed;
 }
@@ -224,6 +246,44 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
     return true;
   }
 
+  @callable({ description: 'Compare best bid/ask, tightest spread, and cross-venue mid dispersion across exchanges' })
+  async getSpreadSummary(
+    symbol = 'BTC',
+    exchanges?: ExchangeId[],
+  ): Promise<CrossExchangeSpreadSummary> {
+    const compared = await compareTickers(symbol, exchanges);
+    return summariseCrossExchangeSpread(compared);
+  }
+
+  @callable({ description: 'Rank top positive and negative Hyperliquid perpetual funding extremes by 24h volume' })
+  async getFundingExtremes(
+    minDayVolumeUsd = 1_000_000,
+    limit = 5,
+  ): Promise<FundingExtremesSummary> {
+    const rows = await fetchHyperliquidFunding(undefined, 200);
+    return rankFundingExtremes(rows, { minDayVolumeUsd, limit });
+  }
+
+  @callable({ description: 'Compute top-N bid/ask notional imbalance and weighted mid price for a Hyperliquid L2 book' })
+  async getOrderbookImbalance(coin = 'ETH', depth = 10): Promise<OrderBookImbalance> {
+    const book = await fetchHyperliquidL2Book(coin, depth);
+    return computeOrderBookImbalance(book, depth);
+  }
+
+  @callable({ description: 'Run an immediate watchlist poll, evaluate alerts, persist snapshots, and return state' })
+  async triggerPoll(): Promise<MarketAgentState> {
+    await this.pollMarkets();
+    return this.state;
+  }
+
+  @callable({ description: 'Clear the lastError field from agent state' })
+  clearLastError(): MarketAgentState {
+    if (this.state.lastError !== null) {
+      this.setState({ ...this.state, lastError: null });
+    }
+    return this.state;
+  }
+
   // Scheduled polling
 
   @callable({ description: 'Start recurring watchlist polling (seconds, minimum 10)' })
@@ -320,6 +380,38 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
           const depth = parsePositiveIntParam(q.get('depth'), 'depth', 10, 1, 100);
           return json(await this.getOrderbook(coin, depth));
         }
+        case 'spread': {
+          const symbol = q.get('symbol') ?? 'BTC';
+          if (!normalizeBase(symbol)) {
+            throw new HttpError(400, 'symbol must not be empty');
+          }
+          const exchanges = parseExchangesParam(q.get('exchanges'));
+          return json(await this.getSpreadSummary(symbol, exchanges));
+        }
+        case 'funding-extremes': {
+          const minVolume = parseNonNegativeNumberParam(
+            q.get('minVolume'),
+            'minVolume',
+            1_000_000,
+            100_000_000_000,
+          );
+          const limit = parsePositiveIntParam(q.get('limit'), 'limit', 5, 1, 50);
+          return json(await this.getFundingExtremes(minVolume, limit));
+        }
+        case 'orderbook-imbalance': {
+          const coin = q.get('coin') ?? 'ETH';
+          if (!normalizeBase(coin)) {
+            throw new HttpError(400, 'coin must not be empty');
+          }
+          const depth = parsePositiveIntParam(q.get('depth'), 'depth', 10, 1, 100);
+          return json(await this.getOrderbookImbalance(coin, depth));
+        }
+        case 'poll': {
+          if (request.method !== 'POST') {
+            throw new HttpError(405, 'Use POST /poll to trigger an immediate watchlist poll');
+          }
+          return json(await this.triggerPoll());
+        }
         case 'positions': {
           const address = q.get('address');
           if (!address) throw new HttpError(400, 'address is required');
@@ -399,9 +491,13 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
               routes: [
                 'health',
                 'prices',
+                'spread',
                 'funding',
+                'funding-extremes',
                 'orderbook',
+                'orderbook-imbalance',
                 'positions',
+                'poll',
                 'watchlist',
                 'alerts',
                 'snapshots',

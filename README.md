@@ -44,13 +44,14 @@ cd crypto-cloudflare-agent
 npm install
 ```
 
-### 1. Run the live mainnet smoke test (Node, zero API keys)
+### 1. Run the unit tests and live mainnet smoke test (Node, zero API keys)
 
 ```bash
+npm test
 npm run smoke
 ```
 
-This runs 8 live mainnet checks against all 10 exchanges, Hyperliquid funding, L2 depth, the HLP vault clearinghouse state, the live `allMids` WebSocket stream, exchange subset deduplication, and input validation guards.
+`npm test` runs the deterministic `node:test` suite across state transitions, alert evaluation, cross-exchange spread summaries, Hyperliquid funding-extreme ranking, and L2 order book imbalance. `npm run smoke` runs 9 live mainnet checks against all 10 exchanges, Hyperliquid funding, L2 depth, the HLP vault clearinghouse state, the live `allMids` WebSocket stream, exchange subset deduplication, input validation guards, and analytics helpers.
 
 ### 2. Run locally with Wrangler
 
@@ -83,8 +84,11 @@ All routes are mounted under `/agents/crypto-market-agent/<instance-name>/`. Inv
 | --- | --- | --- | --- |
 | `GET` | `/health` | none | Current agent state, watchlist, polling status, and last update |
 | `GET` | `/prices` | `?symbol=BTC&exchanges=hyperliquid,binance` | Best bid/ask, mid price, spread (bps), and latency across exchanges |
+| `GET` | `/spread` | `?symbol=BTC&exchanges=hyperliquid,binance` | Best bid/ask venue, tightest/widest spread, and cross-venue mid dispersion (bps) |
 | `GET` | `/funding` | `?coins=BTC,ETH,SOL&limit=10` | Hyperliquid perpetual funding rates, mark/oracle prices, OI, 24h volume |
+| `GET` | `/funding-extremes` | `?minVolume=1000000&limit=5` | Volume-filtered top positive and negative Hyperliquid funding rates |
 | `GET` | `/orderbook` | `?coin=ETH&depth=10` | Hyperliquid L2 order book depth (1 to 100 levels) |
+| `GET` | `/orderbook-imbalance` | `?coin=ETH&depth=10` | Top-N bid/ask notional volume imbalance `[-1, 1]` and weighted mid price |
 | `GET` | `/positions` | `?address=0x...` | Read-only Hyperliquid clearinghouse equity, margin, and open positions |
 | `GET` | `/watchlist` | none | Current watchlist stored in SQLite |
 | `PUT` | `/watchlist` | `{ "coins": ["BTC", "ETH", "SOL"] }` | Replace the watchlist used by scheduled polling |
@@ -95,6 +99,7 @@ All routes are mounted under `/agents/crypto-market-agent/<instance-name>/`. Inv
 | `GET` | `/polling` | none | Current polling interval and watchlist |
 | `POST` | `/polling` | `?interval=60` | Start recurring polling (10 to 86400 seconds) |
 | `DELETE` | `/polling` | none | Stop recurring polling |
+| `POST` | `/poll` | none | Trigger an immediate watchlist poll, alert evaluation, and snapshot write |
 
 See [`examples/client.ts`](./examples/client.ts) for a complete runnable script exercising prices, funding, watchlist updates, polling, and alerts.
 
@@ -103,13 +108,16 @@ See [`examples/client.ts`](./examples/client.ts) for a complete runnable script 
 Every method on `CryptoMarketAgent` decorated with `@callable()` can be invoked directly over WebSockets from `AgentClient` or `useAgent` in the Cloudflare Agents SDK:
 
 - `getPrices(symbol?, exchanges?)`
+- `getSpreadSummary(symbol?, exchanges?)`
 - `getHyperliquidFunding(coins?, limit?)`
+- `getFundingExtremes(minDayVolumeUsd?, limit?)`
 - `getOrderbook(coin?, depth?)`
+- `getOrderbookImbalance(coin?, depth?)`
 - `getPositions(address)`
 - `getSnapshots(coin, limit?)`
 - `setWatchlist(coins)` / `getWatchlist()`
 - `addAlert(coin, direction, targetPrice)` / `listAlerts()` / `removeAlert(id)`
-- `startPolling(intervalSeconds?)` / `stopPolling()`
+- `startPolling(intervalSeconds?)` / `stopPolling()` / `triggerPoll()` / `clearLastError()`
 
 State changes from `pollMarkets()` are broadcast automatically to every connected WebSocket client via `this.setState(...)`.
 

@@ -130,3 +130,31 @@ export interface MarketAgentState {
   lastUpdatedAt: string | null;
   lastError: string | null;
 }
+
+export interface CrossExchangeSpreadSummary {
+  symbol: string;
+  venueCount: number;
+  bestBidVenue: ExchangeTicker | null;
+  bestAskVenue: ExchangeTicker | null;
+  tightestSpreadVenue: ExchangeTicker | null;
+  widestSpreadVenue: ExchangeTicker | null;
+  crossVenueDispersionBps: number | null;
+  errors: Array<{ exchange: ExchangeId; message: string }>;
+}
+
+export interface FundingExtremesSummary {
+  minDayVolumeUsd: number;
+  qualifiedCount: number;
+  averageAnnualisedPct: number | null;
+  topPositive: HyperliquidFundingRow[];
+  topNegative: HyperliquidFundingRow[];
+}
+
+export interface OrderBookImbalance {
+  coin: string;
+  levelsUsed: number;
+  bidNotionalUsd: number;
+  askNotionalUsd: number;
+  imbalanceRatio: number;
+  weightedMidPrice: number | null;
+}

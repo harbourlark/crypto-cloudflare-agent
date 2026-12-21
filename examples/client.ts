@@ -23,7 +23,13 @@ async function main(): Promise<void> {
   const prices = await getJson('/prices?symbol=BTC&exchanges=hyperliquid,binance,okx,coinbase');
   console.log('Cross-exchange prices:', prices);
 
-  // 2. Fetch live Hyperliquid perpetual funding rates
+  // 1b. Summarise best bid/ask, tightest spread, and cross-venue dispersion
+  const spread = await getJson('/spread?symbol=BTC&exchanges=hyperliquid,binance,okx,coinbase');
+  console.log('Spread summary:', spread);
+
+  // 2. Fetch live Hyperliquid perpetual funding rates and volume-filtered extremes
+  const fundingExtremes = await getJson('/funding-extremes?minVolume=1000000&limit=3');
+  console.log('Hyperliquid funding extremes:', fundingExtremes);
   const funding = await getJson('/funding?coins=BTC,ETH,SOL,HYPE&limit=4');
   console.log('Hyperliquid funding:', funding);
 
