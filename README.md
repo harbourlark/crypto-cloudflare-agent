@@ -1,6 +1,7 @@
 # crypto-cloudflare-agent
 
 [![CI](https://github.com/harbourlark/crypto-cloudflare-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/harbourlark/crypto-cloudflare-agent/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/crypto-cloudflare-agent.svg)](https://www.npmjs.com/package/crypto-cloudflare-agent)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-339933)](https://nodejs.org/)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20Agents%20SDK-F38020)](https://developers.cloudflare.com/agents/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6)](https://www.typescriptlang.org/)
@@ -37,6 +38,12 @@ Hyperliquid (@siebly/hyperliquid-api)       9 Spot Exchanges (Siebly SDKs)
 ```
 
 ## Quick start
+
+Install from npm:
+
+```bash
+npm install crypto-cloudflare-agent
+```
 
 ```bash
 git clone https://github.com/harbourlark/crypto-cloudflare-agent.git
