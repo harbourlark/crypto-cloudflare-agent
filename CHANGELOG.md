@@ -2,6 +2,14 @@
 
 All notable changes to `crypto-cloudflare-agent` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Node-safe package subpaths `crypto-cloudflare-agent/exchanges`, `crypto-cloudflare-agent/analytics` and `crypto-cloudflare-agent/state`, so the exchange adapters and helpers can be imported from plain Node.js without loading the agent class.
+
+### Changed
+- README: corrected the quick start (the npm package does not ship `wrangler.jsonc` or `src/`), added example requests and responses captured from `wrangler dev`, HTTP parameter limits, example prompts mapped to routes, an `AgentClient` WebSocket RPC snippet, Node.js library usage, deployment authentication guidance, and an expanded troubleshooting and FAQ section.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

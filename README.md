@@ -39,17 +39,15 @@ Hyperliquid (@siebly/hyperliquid-api)       9 Spot Exchanges (Siebly SDKs)
 
 ## Quick start
 
-Install from npm:
-
-```bash
-npm install crypto-cloudflare-agent
-```
+Clone the repository to run or deploy the Worker. The published npm package ships the compiled library for reuse in other projects (see [Using the library from Node.js](#using-the-library-from-nodejs)); it does not include `wrangler.jsonc` or `src/`, so `wrangler dev` and `wrangler deploy` need the checkout.
 
 ```bash
 git clone https://github.com/harbourlark/crypto-cloudflare-agent.git
 cd crypto-cloudflare-agent
 npm install
 ```
+
+You need Node.js 20 or newer and a Cloudflare account only for deployment. No exchange API keys are required.
 
 ### 1. Run the unit tests and live mainnet smoke test (Node, zero API keys)
 
@@ -77,11 +75,16 @@ curl "http://localhost:8787/agents/crypto-market-agent/desk-1/orderbook?coin=ETH
 curl "http://localhost:8787/agents/crypto-market-agent/desk-1/positions?address=0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"
 ```
 
+Each instance name (`desk-1` above) gets its own Durable Object, SQLite database and state, so you can give every user, desk or bot a separate watchlist and alert set. A new instance starts with the default watchlist `BTC`, `ETH`, `SOL`, `HYPE`.
+
 ### 3. Deploy to Cloudflare Workers
 
 ```bash
+npx wrangler login
 npm run deploy
 ```
+
+Wrangler prints the deployed URL, for example `https://crypto-cloudflare-agent.<your-subdomain>.workers.dev`. Swap `http://localhost:8787` for that URL in any request below. The deployed Worker has no authentication of its own, so read [Security and extending to trading](#security-and-extending-to-trading) before sharing the URL.
 
 ## HTTP API reference
 
@@ -98,7 +101,7 @@ All routes are mounted under `/agents/crypto-market-agent/<instance-name>/`. Inv
 | `GET` | `/orderbook-imbalance` | `?coin=ETH&depth=10` | Top-N bid/ask notional volume imbalance `[-1, 1]` and weighted mid price |
 | `GET` | `/positions` | `?address=0x...` | Read-only Hyperliquid clearinghouse equity, margin, and open positions |
 | `GET` | `/watchlist` | none | Current watchlist stored in SQLite |
-| `PUT` | `/watchlist` | `{ "coins": ["BTC", "ETH", "SOL"] }` | Replace the watchlist used by scheduled polling |
+| `PUT`/`POST` | `/watchlist` | `{ "coins": ["BTC", "ETH", "SOL"] }` | Replace the watchlist used by scheduled polling |
 | `GET` | `/alerts` | none | List active one-shot price alerts |
 | `POST` | `/alerts` | `{ "coin": "BTC", "direction": "above", "targetPrice": 120000 }` | Create a one-shot price alert evaluated against Hyperliquid mids |
 | `DELETE` | `/alerts` | `?id=<alert-id>` | Remove an active price alert |
@@ -106,9 +109,149 @@ All routes are mounted under `/agents/crypto-market-agent/<instance-name>/`. Inv
 | `GET` | `/polling` | none | Current polling interval and watchlist |
 | `POST` | `/polling` | `?interval=60` | Start recurring polling (10 to 86400 seconds) |
 | `DELETE` | `/polling` | none | Stop recurring polling |
-| `POST` | `/poll` | none | Trigger an immediate watchlist poll, alert evaluation, and snapshot write |
+| `POST` | `/poll` | none | Trigger an immediate watchlist poll, alert evaluation, and snapshot write (`GET` returns `405`) |
+
+Unknown routes return `404` with the list of valid routes, and `GET /poll` returns `405`. Other unsupported methods on a known route fall through to that route's read handler.
+
+Parameter limits enforced by the HTTP routes:
+
+| Parameter | Default | Allowed range |
+| --- | --- | --- |
+| `limit` on `/funding` | 10 | 1 to 200 |
+| `limit` on `/funding-extremes` | 5 | 1 to 50 |
+| `limit` on `/snapshots` | 100 | 1 to 1000 |
+| `depth` on `/orderbook` and `/orderbook-imbalance` | 10 | 1 to 100 |
+| `minVolume` on `/funding-extremes` | 1000000 | 0 to 100000000000 |
+| `interval` on `POST /polling` | 60 | 10 to 86400 seconds |
+
+Symbols are normalised to the base coin, so `BTC`, `btcusdt`, `BTC-USDT` and `BTC-PERP` all resolve to `BTC`. Exchange ids are `hyperliquid`, `binance`, `bybit`, `okx`, `bitget`, `kucoin`, `gateio`, `coinbase`, `kraken` and `htx`.
 
 See [`examples/client.ts`](./examples/client.ts) for a complete runnable script exercising prices, funding, watchlist updates, polling, and alerts.
+
+## Example requests and responses
+
+Responses below were captured from `wrangler dev` against live mainnet data, so prices, rates and timestamps will differ when you run them. The base URL is `http://localhost:8787/agents/crypto-market-agent/desk-1`.
+
+**Compare ETH prices on Hyperliquid, Binance and OKX.** Tickers are sorted by spread, tightest first. A venue that fails or times out (10 seconds per venue) is listed in `errors` while the others still return.
+
+```bash
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/prices?symbol=ETH&exchanges=hyperliquid,binance,okx"
+```
+
+```json
+{
+  "symbol": "ETH",
+  "tickers": [
+    { "exchange": "binance", "market": "ETHUSDT", "symbol": "ETH", "bestBid": 1595, "bestAsk": 1595.01, "midPrice": 1595.005, "spreadBps": 0.06, "latencyMs": 368 },
+    { "exchange": "okx", "market": "ETH-USDT", "symbol": "ETH", "bestBid": 1595.14, "bestAsk": 1595.15, "midPrice": 1595.145, "spreadBps": 0.06, "latencyMs": 254 },
+    { "exchange": "hyperliquid", "market": "ETH-PERP", "symbol": "ETH", "bestBid": 1594.2, "bestAsk": 1594.3, "midPrice": 1594.25, "spreadBps": 0.63, "latencyMs": 1086 }
+  ],
+  "errors": []
+}
+```
+
+**Read Hyperliquid funding for BTC and HYPE.** `fundingRate1h` is the hourly rate as a decimal, and `fundingRateAnnualisedPct` annualises it (`fundingRate1h * 24 * 365 * 100`).
+
+```bash
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/funding?coins=BTC,HYPE&limit=2"
+```
+
+```json
+[
+  { "coin": "BTC", "markPrice": 49737, "oraclePrice": 49757, "midPrice": 49737.5, "fundingRate1h": 0.0000125, "fundingRateAnnualisedPct": 10.95, "openInterest": 50670.1023, "dayNotionalVolumeUsd": 1441418325 },
+  { "coin": "HYPE", "markPrice": 69.0356, "oraclePrice": 69.027, "midPrice": 69.0335, "fundingRate1h": 0.0000125, "fundingRateAnnualisedPct": 10.95, "openInterest": 19016658.92, "dayNotionalVolumeUsd": 80083256 }
+]
+```
+
+**Measure Hyperliquid ETH order book imbalance over the top 5 levels.** `imbalanceRatio` ranges from -1 (all notional on the ask side) to 1 (all on the bid side).
+
+```bash
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/orderbook-imbalance?coin=ETH&depth=5"
+```
+
+```json
+{ "coin": "ETH", "levelsUsed": 5, "bidNotionalUsd": 1196659.13, "askNotionalUsd": 2539689.91, "imbalanceRatio": -0.3595, "weightedMidPrice": 1594.2188466563457 }
+```
+
+**Set a watchlist, add a one-shot alert, and poll once.** The examples in this block use a fresh instance named `desk-3`.
+
+```bash
+curl -X PUT -H "content-type: application/json" \
+  -d '{"coins":["BTC","ETH","SOL"]}' \
+  "http://localhost:8787/agents/crypto-market-agent/desk-3/watchlist"
+# {"watchlist":["BTC","ETH","SOL"]}
+
+curl -X POST -H "content-type: application/json" \
+  -d '{"coin":"BTC","direction":"above","targetPrice":250000}' \
+  "http://localhost:8787/agents/crypto-market-agent/desk-3/alerts"
+# HTTP 201
+# {"id":"1a698570-6218-452e-98a2-87ec8af11855","coin":"BTC","direction":"above","targetPrice":250000,"createdAt":"2026-12-27T09:51:54.589Z"}
+
+curl -X POST "http://localhost:8787/agents/crypto-market-agent/desk-3/poll"
+```
+
+```json
+{
+  "watchlist": ["BTC", "ETH", "SOL"],
+  "prices": [
+    { "coin": "BTC", "midPrice": 49729.5, "fundingRate1h": 0.0000125, "markPrice": 49728.5 },
+    { "coin": "ETH", "midPrice": 1594.95, "fundingRate1h": 4.088e-7, "markPrice": 1594.9 },
+    { "coin": "SOL", "midPrice": 60.3945, "fundingRate1h": 0.0000125, "markPrice": 60.395 }
+  ],
+  "lastTriggered": [],
+  "pollingIntervalSeconds": null,
+  "lastUpdatedAt": "2026-12-27T09:51:55.122Z",
+  "lastError": null
+}
+```
+
+**Start and stop scheduled polling.** Starting polling runs one poll immediately, then repeats on the interval through the Durable Object scheduler.
+
+```bash
+curl -X POST "http://localhost:8787/agents/crypto-market-agent/desk-3/polling?interval=60"
+# HTTP 201
+# {"scheduleId":"CLbm4s-1T","intervalSeconds":60}
+
+curl "http://localhost:8787/agents/crypto-market-agent/desk-3/snapshots?coin=BTC&limit=2"
+```
+
+```json
+[
+  { "coin": "BTC", "mid_price": 49729.5, "mark_price": 49728.5, "funding_rate_1h": 0.0000125, "captured_at": "2026-12-27T09:51:55.753Z" },
+  { "coin": "BTC", "mid_price": 49729.5, "mark_price": 49728.5, "funding_rate_1h": 0.0000125, "captured_at": "2026-12-27T09:51:55.122Z" }
+]
+```
+
+```bash
+curl -X DELETE "http://localhost:8787/agents/crypto-market-agent/desk-3/polling"
+# {"cancelled":1}
+```
+
+**Validation errors** return `400` with a readable message:
+
+```bash
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/prices?exchanges=foo"
+# {"error":"Unknown exchange \"foo\". Supported: hyperliquid, binance, bybit, okx, bitget, kucoin, gateio, coinbase, kraken, htx"}
+
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/orderbook?depth=500"
+# {"error":"depth must be an integer between 1 and 100"}
+```
+
+### Example prompts for AI assistants
+
+When an AI coding assistant or chat client calls this Worker as an HTTP tool, these prompts map directly onto routes:
+
+| Prompt | Request |
+| --- | --- |
+| "Compare the BTC price on Hyperliquid, Binance and Coinbase" | `GET /prices?symbol=BTC&exchanges=hyperliquid,binance,coinbase` |
+| "Which venue has the tightest BTC spread right now?" | `GET /spread?symbol=BTC` |
+| "What is the current Hyperliquid funding rate for HYPE?" | `GET /funding?coins=HYPE&limit=1` |
+| "Show the Hyperliquid perps with the most negative funding and over $50M daily volume" | `GET /funding-extremes?minVolume=50000000&limit=5` |
+| "Is the ETH order book on Hyperliquid bid or ask heavy?" | `GET /orderbook-imbalance?coin=ETH&depth=10` |
+| "Watch BTC, ETH and SOL every minute and alert me if BTC goes above 250000" | `PUT /watchlist`, `POST /alerts`, `POST /polling?interval=60` |
+| "Show the last 100 BTC snapshots" | `GET /snapshots?coin=BTC&limit=100` |
+
+
 
 ## WebSocket RPC (`@callable` methods)
 
@@ -127,6 +270,56 @@ Every method on `CryptoMarketAgent` decorated with `@callable()` can be invoked 
 - `startPolling(intervalSeconds?)` / `stopPolling()` / `triggerPoll()` / `clearLastError()`
 
 State changes from `pollMarkets()` are broadcast automatically to every connected WebSocket client via `this.setState(...)`.
+
+`clearLastError()` is available over RPC only; it has no HTTP route.
+
+A minimal browser or Node client using `AgentClient` from the `agents` package:
+
+```ts
+import { AgentClient } from 'agents/client';
+import type { CryptoMarketAgent } from 'crypto-cloudflare-agent';
+
+const client = new AgentClient<CryptoMarketAgent>({
+  agent: 'crypto-market-agent',
+  name: 'desk-1',
+  host: 'localhost:8787',
+});
+
+const funding = await client.call('getHyperliquidFunding', [['BTC', 'ETH'], 2]);
+console.log(funding);
+```
+
+
+
+## Using the library from Node.js
+
+The exchange adapters, analytics and state helpers also run in plain Node.js 20+, which is how `npm run smoke` works. The package root re-exports `CryptoMarketAgent`, and that module imports `cloudflare:workers`, which Node cannot load. Import the Node-safe subpaths instead:
+
+```bash
+npm install crypto-cloudflare-agent
+```
+
+```ts
+import { compareTickers, fetchHyperliquidFunding } from 'crypto-cloudflare-agent/exchanges';
+import { summariseCrossExchangeSpread } from 'crypto-cloudflare-agent/analytics';
+
+const compared = await compareTickers('SOL', ['hyperliquid', 'kraken']);
+console.log(summariseCrossExchangeSpread(compared));
+
+const funding = await fetchHyperliquidFunding(['BTC', 'ETH'], 2);
+console.log(funding);
+```
+
+| Subpath | Contents |
+| --- | --- |
+| `crypto-cloudflare-agent` | Everything, including `CryptoMarketAgent` (Workers and Durable Objects only) |
+| `crypto-cloudflare-agent/exchanges` | `compareTickers`, `fetchTicker`, `fetchExchangeOrderBook`, `fetchHyperliquidFunding`, `fetchHyperliquidL2Book`, `fetchHyperliquidClearinghouse`, `fetchHyperliquidMids`, `streamHyperliquidAllMids`, `EXCHANGE_DESCRIPTORS` |
+| `crypto-cloudflare-agent/analytics` | `summariseCrossExchangeSpread`, `rankFundingExtremes`, `computeOrderBookImbalance` |
+| `crypto-cloudflare-agent/state` | `DEFAULT_WATCHLIST`, `MAX_SNAPSHOT_ROWS`, alert evaluation and watchlist helpers |
+
+The Hyperliquid helpers `fetchHyperliquidFunding`, `fetchHyperliquidL2Book`, `fetchHyperliquidClearinghouse` and `fetchHyperliquidMids` take an optional trailing `testnet` argument, and `streamHyperliquidAllMids` accepts `testnet: true`. All default to mainnet. The deployed agent always reads Hyperliquid mainnet.
+
+The live `allMids` WebSocket stream is exposed through `streamHyperliquidAllMids()` in the library and checked by the smoke test. The agent's scheduled polling uses the `allMids` REST snapshot on each poll.
 
 ## Supported exchanges and Siebly SDKs
 
@@ -147,20 +340,40 @@ All 10 active [Siebly](https://siebly.com) exchange SDKs are wired in with zero 
 
 ## Security and extending to trading
 
-Out of the box, every route in this agent uses public market data and read-only clearinghouse endpoints, so no API keys or private keys are needed.
+Out of the box, every route in this agent uses public market data and read-only clearinghouse endpoints, so no API keys or private keys are needed. `/positions` reads public on-chain account state for any address and never needs a key.
+
+The Worker ships without authentication. Anyone who knows a deployed URL and an instance name can read and change that instance's watchlist, alerts and polling schedule, and frequent polling keeps the Durable Object active. Before deploying somewhere public, put the Worker behind authentication, for example Cloudflare Access or a bearer token check in the default `fetch` handler.
 
 If you extend the agent with authenticated order placement or account endpoints:
 
-- Store credentials exclusively in Wrangler secrets (`npx wrangler secret put`), never in `wrangler.jsonc` or source files.
-- For Hyperliquid, use a dedicated API (agent) wallet rather than your main wallet private key.
-- For exchange API keys, always configure strict IP whitelists where supported and grant only the minimum permissions required for the agent's capabilities (for example, disable withdrawal permissions).
-- Protect your Worker routes with authentication (such as Cloudflare Access or bearer token checks in `fetch`) before exposing any authenticated actions.
+- Store credentials exclusively in Wrangler secrets, never in `wrangler.jsonc`, `.dev.vars` committed to git, or source files:
 
-## Troubleshooting
+  ```bash
+  npx wrangler secret put HYPERLIQUID_PRIVATE_KEY
+  npx wrangler secret list
+  ```
+
+  For local development, put secrets in `.dev.vars`, which is already listed in `.gitignore`. Read them from `env` inside the agent.
+- For Hyperliquid, use a dedicated API (agent) wallet rather than your main wallet private key. Agent wallets can sign trades and cannot withdraw.
+- For exchange API keys, configure strict IP whitelists where the exchange supports them, and grant only the minimum permissions the agent needs (read and trade). Never grant withdrawal permission to a key used by an agent.
+- Build and test authenticated features against testnet or exchange sandbox environments first. The Hyperliquid helpers accept `testnet: true`, and the Siebly SDKs document testnet options for each exchange, for example [docs.siebly.com/hyperliquid/](https://docs.siebly.com/hyperliquid/).
+- Require authentication on every route that can place, amend or cancel orders.
+
+## Troubleshooting and FAQ
 
 - **`workerd` cache mode errors**: Cloudflare Workers only accepts `cache: 'no-store'` on `fetch`. Every Siebly client in `src/exchanges.ts` passes `{ fetchOptions: { cache: 'no-store' } }` so the exact same code runs in both Node and Workers.
 - **`nodejs_compat` flag**: Keep `"compatibility_flags": ["nodejs_compat"]` enabled in `wrangler.jsonc` so Node built-ins used by dependencies resolve cleanly inside Workers.
 - **SQLite migration on first deploy**: `wrangler.jsonc` includes `"new_sqlite_classes": ["CryptoMarketAgent"]` under `migrations`. Keep that tag intact when deploying to a new Cloudflare account.
+- **`Only URLs with a scheme in: file, data, and node are supported ... Received protocol 'cloudflare:'`**: Node tried to load the package root, which pulls in the agent class. Import `crypto-cloudflare-agent/exchanges`, `crypto-cloudflare-agent/analytics` or `crypto-cloudflare-agent/state` from Node instead.
+- **`404` with `Use /agents/crypto-market-agent/<name>/<route>`**: The request did not match an agent route. Check the path starts with `/agents/crypto-market-agent/` followed by an instance name and a route such as `/health`. The bare Worker URL returns this message.
+- **`404` with a `routes` list**: The instance was found, and the last path segment is not a known route. Use one of the routes in the list.
+- **An alert never fires**: Alerts are checked only when a poll runs. Start polling with `POST /polling?interval=60` or call `POST /poll`. Alerts compare against the Hyperliquid mid price, and a triggered alert is removed because alerts are one-shot. Triggered alerts appear in `lastTriggered` in the agent state (the latest 20).
+- **Snapshots are empty**: Snapshots are written by polls. Run `POST /poll` or start polling, then query `GET /snapshots?coin=BTC`. The database keeps the most recent 5,000 snapshot rows across all coins.
+- **A price is missing for one exchange**: Look in the `errors` array of the `/prices` response. Common causes are a coin that is not listed on that venue's USDT or USD spot market, or a venue timing out after 10 seconds.
+- **Kraken shows `XBTUSD`**: Kraken uses `XBT` for Bitcoin. Pass `symbol=BTC` as usual; the adapter maps it to the Kraken pair.
+- **Port 8787 is already in use**: Run `npx wrangler dev --port 8788` and adjust the URLs.
+- **Do I need exchange API keys?** No. Every route uses public endpoints.
+- **Does the agent place orders?** No. It reads market data and public account state, and stores watchlists, alerts and snapshots.
 
 ## Related projects
 
