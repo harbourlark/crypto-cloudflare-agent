@@ -45,3 +45,7 @@ Public market data requires no API keys. Whenever authenticated exchange API key
 - Siebly Docs: https://docs.siebly.com/
 - Siebly Docs llms.txt: https://docs.siebly.com/llms.txt
 - Siebly Website: https://siebly.io and https://siebly.com
+
+## Hyperliquid symbols
+
+Hyperliquid coins are resolved with the @siebly/hyperliquid-api nameToCoin() helper: KPEPE becomes kPEPE, PURR/USDC stays the spot pair, HYPE/USDC becomes @107, and xyz:TSLA is a HIP-3 market. See examples/hyperliquid-symbols.ts.

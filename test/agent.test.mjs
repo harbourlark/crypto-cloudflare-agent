@@ -304,3 +304,30 @@ test('computeOrderBookImbalance handles empty books safely', () => {
   assert.equal(imbalance.imbalanceRatio, 0);
   assert.equal(imbalance.weightedMidPrice, null);
 });
+
+test('formatExchangeError turns plain-object SDK rejections into readable messages', async () => {
+  const { formatExchangeError } = await import('../dist/errors.js');
+  assert.equal(formatExchangeError({ code: -1121, message: 'Invalid symbol.', body: { code: -1121 } }), 'Invalid symbol.');
+  assert.equal(
+    formatExchangeError({ code: 400, message: 'Bad Request', body: { code: '40034', msg: 'Parameter X does not exist' } }),
+    'Parameter X does not exist',
+  );
+  assert.equal(
+    formatExchangeError({ code: 200, message: 'OK', body: { status: 'error', 'err-msg': 'invalid symbol' } }),
+    'invalid symbol',
+  );
+  assert.equal(formatExchangeError({ code: '51001', msg: 'Instrument ID does not exist.' }), 'Instrument ID does not exist.');
+  assert.equal(formatExchangeError(new Error('rows is not iterable')), 'rows is not iterable');
+  assert.equal(formatExchangeError('boom'), 'boom');
+});
+
+test('Hyperliquid symbol helpers label spot, outcome and HIP-3 markets', async () => {
+  const { hyperliquidHip3Dex, hyperliquidMarketLabel, isHyperliquidSpotCoin } = await import('../dist/symbols.js');
+  assert.equal(isHyperliquidSpotCoin('PURR/USDC'), true);
+  assert.equal(isHyperliquidSpotCoin('@107'), true);
+  assert.equal(isHyperliquidSpotCoin('kPEPE'), false);
+  assert.equal(hyperliquidMarketLabel('kPEPE'), 'kPEPE-PERP');
+  assert.equal(hyperliquidMarketLabel('@107'), '@107');
+  assert.equal(hyperliquidHip3Dex('xyz:TSLA'), 'xyz');
+  assert.equal(hyperliquidHip3Dex('BTC'), null);
+});

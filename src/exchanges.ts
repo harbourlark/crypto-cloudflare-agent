@@ -27,6 +27,23 @@ import {
   type HyperliquidL2Book,
   type NormalizedOrderBook,
 } from './types.js';
+import { formatExchangeError } from './errors.js';
+import {
+  hyperliquidHip3Dex,
+  hyperliquidMarketLabel,
+  isHyperliquidSpotCoin,
+  resolveHyperliquidCoin,
+} from './symbols.js';
+
+export {
+  formatExchangeError,
+};
+export {
+  hyperliquidHip3Dex,
+  hyperliquidMarketLabel,
+  isHyperliquidSpotCoin,
+  resolveHyperliquidCoin,
+} from './symbols.js';
 
 /**
  * Shared request options for every Siebly REST client. Inside Cloudflare Workers the
@@ -173,15 +190,18 @@ export async function fetchExchangeOrderBook(
 
   switch (exchange) {
     case 'hyperliquid': {
-      const book = await getHyperliquidClient().getOrderBook({ coin: base });
+      // Resolve through the SDK nameToCoin() so kPEPE, PURR/USDC, HYPE/USDC and xyz:TSLA
+      // reach the right market instead of being upper-cased into a different one.
+      const coin = await resolveHyperliquidCoin(rawSymbol);
+      const book = await getHyperliquidClient().getOrderBook({ coin });
       if (!book || !book.levels) {
-        throw new Error(`No order book returned for ${base} on Hyperliquid`);
+        throw new Error(`No order book returned for ${coin} on Hyperliquid`);
       }
       const [rawBids, rawAsks] = book.levels;
       return {
         exchange,
-        market: `${base}-PERP`,
-        symbol: base,
+        market: hyperliquidMarketLabel(coin),
+        symbol: coin,
         bids: rawBids.slice(0, safeDepth).map((l) => ({ price: Number(l.px), size: Number(l.sz) })),
         asks: rawAsks.slice(0, safeDepth).map((l) => ({ price: Number(l.px), size: Number(l.sz) })),
         latencyMs: Math.round(performance.now() - started),
@@ -210,6 +230,11 @@ export async function fetchExchangeOrderBook(
         symbol: market,
         limit: safeDepth,
       });
+      if (!Array.isArray(res.result?.b) || !Array.isArray(res.result?.a)) {
+        throw new Error(
+          `No order book returned for ${market} on Bybit${res.retMsg && res.retMsg !== 'OK' ? `: ${res.retMsg}` : ''}`,
+        );
+      }
       return {
         exchange,
         market,
@@ -260,6 +285,9 @@ export async function fetchExchangeOrderBook(
     case 'kucoin': {
       const market = `${base}-USDT`;
       const res = await getKucoinClient().getOrderBookLevel100({ symbol: market });
+      if (!res.data || !Array.isArray(res.data.bids) || !Array.isArray(res.data.asks)) {
+        throw new Error(`No order book returned for ${market} on KuCoin (unknown symbol?)`);
+      }
       return {
         exchange,
         market,
@@ -332,6 +360,9 @@ export async function fetchExchangeOrderBook(
     case 'htx': {
       const market = `${base.toLowerCase()}usdt`;
       const res = await getHtxClient().getMarketDepth({ symbol: market, type: 'step0', depth: 20 });
+      if (!res.tick || !Array.isArray(res.tick.bids) || !Array.isArray(res.tick.asks)) {
+        throw new Error(`No order book returned for ${market} on HTX`);
+      }
       return {
         exchange,
         market: market.toUpperCase(),
@@ -392,7 +423,7 @@ export async function compareTickers(
   }
 
   const settled = await Promise.allSettled(
-    uniqueExchanges.map((ex) => fetchTicker(ex, symbol, timeoutMs)),
+    uniqueExchanges.map((ex) => fetchTicker(ex, ex === 'hyperliquid' ? rawSymbol : symbol, timeoutMs)),
   );
 
   const tickers: ExchangeTicker[] = [];
@@ -403,8 +434,7 @@ export async function compareTickers(
     if (outcome.status === 'fulfilled') {
       tickers.push(outcome.value);
     } else {
-      const message =
-        outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+      const message = formatExchangeError(outcome.reason);
       errors.push({ exchange, message });
     }
   });
@@ -438,17 +468,21 @@ export async function fetchHyperliquidFunding(
   testnet = false,
 ): Promise<HyperliquidFundingRow[]> {
   const safeLimit = clampPositiveInt(limit, 10, 1, 200);
-  const [meta, contexts] = await getHyperliquidClient(testnet).getPerpAssetContexts();
-  const wanted =
-    coins && coins.length > 0
-      ? new Set(coins.map((c) => normalizeBase(c)).filter((c) => c.length > 0))
-      : null;
+  const client = getHyperliquidClient(testnet);
+  const requested = (coins ?? []).map((c) => c.trim()).filter((c) => c.length > 0);
+  const resolved = await Promise.all(requested.map((c) => resolveHyperliquidCoin(c, testnet)));
+  const wanted = resolved.length > 0 ? new Set(resolved) : null;
+  // HIP-3 builder DEX markets (xyz:TSLA and similar) live on their own DEX, so load
+  // those DEX contexts as well when a requested coin names one.
+  const dexes = ['', ...new Set(resolved.map(hyperliquidHip3Dex).filter((d): d is string => d !== null))];
+  const books = await Promise.all(dexes.map((dex) => client.getPerpAssetContexts(dex ? { dex } : undefined)));
 
   const rows: HyperliquidFundingRow[] = [];
+  for (const [meta, contexts] of books) {
   meta.universe.forEach((asset, i) => {
     const ctx = contexts[i];
     if (!ctx) return;
-    if (wanted && wanted.size > 0 && !wanted.has(asset.name.toUpperCase())) return;
+    if (wanted && wanted.size > 0 && !wanted.has(asset.name)) return;
     const fundingRate1h = Number(ctx.funding);
     rows.push({
       coin: asset.name,
@@ -461,21 +495,19 @@ export async function fetchHyperliquidFunding(
       dayNotionalVolumeUsd: Math.round(Number(ctx.dayNtlVlm)),
     });
   });
+  }
 
   rows.sort((a, b) => b.dayNotionalVolumeUsd - a.dayNotionalVolumeUsd);
   return rows.slice(0, safeLimit);
 }
 
-/** Live Hyperliquid L2 order book for a perpetual coin. */
+/** Live Hyperliquid L2 order book for a perpetual, spot, spot index or HIP-3 coin. */
 export async function fetchHyperliquidL2Book(
   rawCoin: string,
   depth = 10,
   testnet = false,
 ): Promise<HyperliquidL2Book> {
-  const coin = normalizeBase(rawCoin);
-  if (!coin) {
-    throw new Error('Coin is required');
-  }
+  const coin = await resolveHyperliquidCoin(rawCoin, testnet);
   const safeDepth = clampPositiveInt(depth, 10, 1, 100);
   const book = await getHyperliquidClient(testnet).getOrderBook({ coin });
   if (!book || !book.levels) {
@@ -530,9 +562,40 @@ export async function fetchHyperliquidClearinghouse(
   };
 }
 
-/** Current Hyperliquid mid prices for every listed coin. */
-export async function fetchHyperliquidMids(testnet = false): Promise<AllMidsResponse> {
-  return getHyperliquidClient(testnet).getAllMids();
+/**
+ * Current Hyperliquid mid prices. The default allMids response covers the main perp DEX
+ * and spot markets; pass HIP-3 DEX names (for example xyz) to merge their mids too.
+ */
+export async function fetchHyperliquidMids(
+  testnet = false,
+  hip3Dexes: readonly string[] = [],
+): Promise<AllMidsResponse> {
+  const client = getHyperliquidClient(testnet);
+  const dexes = Array.from(new Set(hip3Dexes.filter((d) => d.length > 0)));
+  const [main, ...extra] = await Promise.all([
+    client.getAllMids(),
+    ...dexes.map((dex) => client.getAllMids({ dex })),
+  ]);
+  return Object.assign({}, main, ...extra);
+}
+
+/**
+ * Resolve stored watchlist or alert coins to canonical Hyperliquid names. Unknown or
+ * unresolvable entries keep their stored value so one bad coin cannot stop a poll.
+ */
+export async function canonicalHyperliquidCoins(
+  coins: readonly string[],
+  testnet = false,
+): Promise<string[]> {
+  return Promise.all(
+    coins.map(async (coin) => {
+      try {
+        return await resolveHyperliquidCoin(coin, testnet);
+      } catch {
+        return coin;
+      }
+    }),
+  );
 }
 
 export interface AllMidsStream {

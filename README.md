@@ -124,9 +124,79 @@ Parameter limits enforced by the HTTP routes:
 | `minVolume` on `/funding-extremes` | 1000000 | 0 to 100000000000 |
 | `interval` on `POST /polling` | 60 | 10 to 86400 seconds |
 
-Symbols are normalised to the base coin, so `BTC`, `btcusdt`, `BTC-USDT` and `BTC-PERP` all resolve to `BTC`. Exchange ids are `hyperliquid`, `binance`, `bybit`, `okx`, `bitget`, `kucoin`, `gateio`, `coinbase`, `kraken` and `htx`.
+On the nine spot exchanges, symbols are normalised to the base coin, so `BTC`, `btcusdt` and `BTC-USDT` all resolve to `BTC`. Hyperliquid symbols are resolved separately; see [Hyperliquid symbols](#hyperliquid-symbols). Exchange ids are `hyperliquid`, `binance`, `bybit`, `okx`, `bitget`, `kucoin`, `gateio`, `coinbase`, `kraken` and `htx`.
 
 See [`examples/client.ts`](./examples/client.ts) for a complete runnable script exercising prices, funding, watchlist updates, polling, and alerts.
+
+
+## Hyperliquid symbols
+
+Hyperliquid coin names are case-sensitive, and spot markets are named differently from perpetuals. Every Hyperliquid symbol the agent or library receives (order books, order book imbalance, funding filters, watchlists, alerts, snapshots, and the Hyperliquid leg of `/prices` and `/spread`) is resolved through the `nameToCoin()` helper of [`@siebly/hyperliquid-api`](https://github.com/sieblyio/hyperliquid-api) before the request is sent. The other nine exchanges keep the base-coin normalisation described above.
+
+| Input | Canonical Hyperliquid coin | Market |
+| --- | --- | --- |
+| `BTC`, `btc`, `BTC-PERP`, `btc-usdt` | `BTC` | BTC perpetual |
+| `kPEPE`, `KPEPE`, `kpepe` | `kPEPE` | kPEPE perpetual |
+| `PURR/USDC` | `PURR/USDC` | PURR/USDC spot pair |
+| `HYPE/USDC` | `@107` | HYPE/USDC spot pair |
+| `@107` | `@107` | HYPE/USDC spot pair |
+| `xyz:TSLA`, `XYZ:TSLA` | `xyz:TSLA` | HIP-3 builder DEX perpetual |
+
+Watchlists and alerts store the canonical coin, so a watchlist saved as `["KPEPE", "PURR/USDC", "HYPE/USDC"]` is stored as `["kPEPE", "PURR/USDC", "@107"]`. Polling merges the HIP-3 `allMids` for any builder DEX named in the watchlist or alerts, so `xyz:TSLA` gets a mid price and can trigger alerts. Spot markets have no funding rate, so their `fundingRate1h` and `markPrice` in poll results are `null`. An unknown Hyperliquid market returns a clear error that lists the accepted forms.
+
+```bash
+curl "http://localhost:8787/agents/crypto-market-agent/desk-1/orderbook?coin=PURR/USDC&depth=2"
+# {"coin":"PURR/USDC","bids":[{"price":0.075497,"size":2851},{"price":0.075476,"size":2838}],"asks":[...],"bestBid":0.075497,"bestAsk":0.075645,...}
+
+curl -X PUT "http://localhost:8787/agents/crypto-market-agent/desk-1/watchlist" \
+  -H "content-type: application/json" \
+  -d '{"coins":["KPEPE","PURR/USDC","HYPE/USDC","xyz:TSLA","btc-usdt","BTC"]}'
+# {"watchlist":["kPEPE","PURR/USDC","@107","xyz:TSLA","BTC"]}
+```
+
+## Examples
+
+Both examples are type-checked with `tsc --strict` (`npm run typecheck:examples`).
+
+- [`examples/client.ts`](./examples/client.ts) calls a running Worker over HTTP: prices, spreads, funding, watchlist, polling and alerts.
+- [`examples/hyperliquid-symbols.ts`](./examples/hyperliquid-symbols.ts) runs in plain Node.js against `crypto-cloudflare-agent/exchanges` and prints canonical Hyperliquid coins, L2 books, funding including a HIP-3 market, cross-exchange prices for `HYPE/USDC`, and readable errors for an unknown symbol on all 10 exchanges.
+
+```bash
+npm run build
+npx tsx examples/hyperliquid-symbols.ts
+```
+
+Output captured from live public mainnet data on 27 Dec 2026:
+
+```text
+Canonical Hyperliquid coins (SDK nameToCoin):
+  btc        -> BTC
+  BTC-PERP   -> BTC
+  kPEPE      -> kPEPE
+  KPEPE      -> kPEPE
+  PURR/USDC  -> PURR/USDC
+  HYPE/USDC  -> @107
+  @107       -> @107
+  XYZ:TSLA   -> xyz:TSLA
+
+Hyperliquid L2 books (top of book):
+  kPEPE      coin=kPEPE      bid=0.003739 ask=0.00374 spread=2.67bps
+  PURR/USDC  coin=PURR/USDC  bid=0.075457 ask=0.075518 spread=8.08bps
+  HYPE/USDC  coin=@107       bid=68.973 ask=68.974 spread=0.14bps
+  xyz:TSLA   coin=xyz:TSLA   bid=392.77 ask=392.83 spread=1.53bps
+
+Readable errors for an unknown symbol on all 10 exchanges:
+  hyperliquid Unknown Hyperliquid market "NOTACOINXYZ". Use a perpetual coin such as BTC or kPEPE, a spot pair such as PURR/USDC or HYPE/USDC, a spot index such as @107, or a HIP-3 coin such as xyz:TSLA.
+  binance     Invalid symbol.
+  bybit       No order book returned for NOTACOINXYZUSDT on Bybit: Not supported symbols
+  okx         Instrument ID does not exist.
+  bitget      Parameter NOTACOINXYZUSDT does not exist
+  kucoin      No order book returned for NOTACOINXYZ-USDT on KuCoin (unknown symbol?)
+  gateio      Invalid currency NOTACOINXYZ
+  coinbase    valid product_id is required
+  kraken      EQuery:Unknown asset pair
+  htx         invalid symbol
+```
 
 ## Example requests and responses
 
@@ -370,6 +440,7 @@ If you extend the agent with authenticated order placement or account endpoints:
 - **An alert never fires**: Alerts are checked only when a poll runs. Start polling with `POST /polling?interval=60` or call `POST /poll`. Alerts compare against the Hyperliquid mid price, and a triggered alert is removed because alerts are one-shot. Triggered alerts appear in `lastTriggered` in the agent state (the latest 20).
 - **Snapshots are empty**: Snapshots are written by polls. Run `POST /poll` or start polling, then query `GET /snapshots?coin=BTC`. The database keeps the most recent 5,000 snapshot rows across all coins.
 - **A price is missing for one exchange**: Look in the `errors` array of the `/prices` response. Common causes are a coin that is not listed on that venue's USDT or USD spot market, or a venue timing out after 10 seconds.
+- **Unknown symbols showed `[object Object]`**: fixed. Exchange errors in the `errors` array are now readable messages from the exchange, such as `Invalid symbol.` on Binance or `invalid symbol` on HTX, and unknown Bybit or KuCoin symbols no longer fail with an internal property error.
 - **Kraken shows `XBTUSD`**: Kraken uses `XBT` for Bitcoin. Pass `symbol=BTC` as usual; the adapter maps it to the Kraken pair.
 - **Port 8787 is already in use**: Run `npx wrangler dev --port 8788` and adjust the URLs.
 - **Do I need exchange API keys?** No. Every route uses public endpoints.

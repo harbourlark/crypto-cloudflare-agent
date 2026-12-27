@@ -33,7 +33,8 @@
     "smoke": "tsc && node dist/smoke.js",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "npm run build && node --test test/*.test.mjs"
+    "test": "npm run build && node --test test/*.test.mjs",
+    "typecheck:examples": "npm run build && tsc -p tsconfig.examples.json"
   },
   "keywords": [
     "cloudflare-agents",

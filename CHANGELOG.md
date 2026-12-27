@@ -4,6 +4,19 @@ All notable changes to `crypto-cloudflare-agent` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Hyperliquid symbols are resolved through the SDK `nameToCoin()` helper instead of being upper-cased. `KPEPE` now maps to `kPEPE`, `PURR/USDC` reads the PURR/USDC spot pair instead of the PURR perpetual, `HYPE/USDC` reads the spot market `@107`, and `XYZ:TSLA` maps to `xyz:TSLA`. This applies to order books, order book imbalance, funding filters, watchlists, alerts, snapshots and the Hyperliquid leg of cross-exchange prices.
+- Watchlists no longer strip the `/USDC` suffix from spot pairs before storing them.
+- Funding lookups and polling now include HIP-3 builder DEX markets such as `xyz:TSLA`, including their `allMids` prices for alerts.
+- Exchange failures returned as plain objects are reported as readable messages instead of `[object Object]`; unknown Bybit and KuCoin symbols no longer fail with internal property access errors.
+
+### Added
+- `resolveHyperliquidCoin()`, `hyperliquidMarketLabel()`, `isHyperliquidSpotCoin()`, `hyperliquidHip3Dex()`, `canonicalHyperliquidCoins()` and `formatExchangeError()` exported from `crypto-cloudflare-agent/exchanges`.
+- `examples/hyperliquid-symbols.ts`, `tsconfig.examples.json` and `npm run typecheck:examples`.
+- README section on Hyperliquid symbols and examples with captured live output.
+
+### Earlier unreleased changes
+
 ### Added
 - Node-safe package subpaths `crypto-cloudflare-agent/exchanges`, `crypto-cloudflare-agent/analytics` and `crypto-cloudflare-agent/state`, so the exchange adapters and helpers can be imported from plain Node.js without loading the agent class.
 

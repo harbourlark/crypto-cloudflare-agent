@@ -1,14 +1,18 @@
 import { Agent, callable, routeAgentRequest } from 'agents';
 import {
+  canonicalHyperliquidCoins,
   compareTickers,
   fetchHyperliquidClearinghouse,
   fetchHyperliquidFunding,
   fetchHyperliquidL2Book,
   fetchHyperliquidMids,
   isExchangeId,
+  hyperliquidHip3Dex,
   isValidEvmAddress,
   normalizeBase,
+  resolveHyperliquidCoin,
 } from './exchanges.js';
+import { formatExchangeError } from './errors.js';
 import {
   computeOrderBookImbalance,
   rankFundingExtremes,
@@ -21,7 +25,6 @@ import {
   evaluateAlerts,
   isAlertDirection,
   MAX_SNAPSHOT_ROWS,
-  normaliseWatchlist,
 } from './state.js';
 import {
   ALL_EXCHANGES,
@@ -75,7 +78,7 @@ function json(data: unknown, status = 200): Response {
 }
 
 function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return formatExchangeError(err);
 }
 
 function parsePositiveIntParam(
@@ -184,9 +187,9 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
   }
 
   @callable({ description: 'Recent persisted price and funding snapshots for a coin' })
-  getSnapshots(coin: string, limit = 100): SnapshotRow[] {
-    const base = normalizeBase(coin);
-    if (!base) throw new Error('Coin is required');
+  async getSnapshots(coin: string, limit = 100): Promise<SnapshotRow[]> {
+    if (!coin.trim()) throw new Error('Coin is required');
+    const base = await resolveHyperliquidCoin(coin);
     const safeLimit = Number.isFinite(limit) ? Math.min(1000, Math.max(1, Math.trunc(limit))) : 100;
     return this.sql<SnapshotRow>`SELECT coin, mid_price, mark_price, funding_rate_1h, captured_at
       FROM snapshots WHERE coin = ${base} ORDER BY id DESC LIMIT ${safeLimit}`;
@@ -195,8 +198,9 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
   // Watchlist
 
   @callable({ description: 'Replace the watchlist used by scheduled polling' })
-  setWatchlist(coins: string[]): string[] {
-    const watchlist = normaliseWatchlist(coins);
+  async setWatchlist(coins: string[]): Promise<string[]> {
+    const trimmed = coins.map((c) => c.trim()).filter((c) => c.length > 0);
+    const watchlist = Array.from(new Set(await canonicalHyperliquidCoins(trimmed)));
     if (watchlist.length === 0) {
       throw new Error('Watchlist must contain at least one valid coin');
     }
@@ -217,9 +221,10 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
   // Alerts
 
   @callable({ description: 'Add a one-shot price alert evaluated against Hyperliquid mids' })
-  addAlert(coin: string, direction: AlertDirection, targetPrice: number): PriceAlert {
+  async addAlert(coin: string, direction: AlertDirection, targetPrice: number): Promise<PriceAlert> {
     if (!isAlertDirection(direction)) throw new Error('direction must be "above" or "below"');
-    const alert = createAlert(coin, direction, targetPrice);
+    const canonical = await resolveHyperliquidCoin(coin);
+    const alert = { ...createAlert(coin, direction, targetPrice), coin: canonical };
     this.sql`INSERT INTO alerts (id, coin, direction, target_price, created_at)
       VALUES (${alert.id}, ${alert.coin}, ${alert.direction}, ${alert.targetPrice}, ${alert.createdAt})`;
     return alert;
@@ -311,13 +316,23 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
 
   /** Scheduled callback: refresh prices and funding, fire alerts, persist snapshots, broadcast state. */
   async pollMarkets(): Promise<void> {
-    const watchlist = this.getWatchlist();
+    // Stored coins are canonicalised on read, so watchlists saved before canonical
+    // names were introduced (for example KPEPE) still match the allMids keys.
+    const storedAlerts = this.listAlerts();
+    const [watchlist, alertCoins] = await Promise.all([
+      canonicalHyperliquidCoins(this.getWatchlist()),
+      canonicalHyperliquidCoins(storedAlerts.map((a) => a.coin)),
+    ]);
+    const alerts = storedAlerts.map((a, i) => ({ ...a, coin: alertCoins[i] ?? a.coin }));
+    const hip3Dexes = [...watchlist, ...alertCoins]
+      .map(hyperliquidHip3Dex)
+      .filter((d): d is string => d !== null);
     try {
       const [mids, funding] = await Promise.all([
-        fetchHyperliquidMids(),
+        fetchHyperliquidMids(false, hip3Dexes),
         fetchHyperliquidFunding(watchlist, watchlist.length || 10),
       ]);
-      const fundingByCoin = new Map(funding.map((f) => [f.coin.toUpperCase(), f]));
+      const fundingByCoin = new Map(funding.map((f) => [f.coin, f]));
       const now = new Date();
       const capturedAt = now.toISOString();
 
@@ -338,7 +353,7 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
       }
       this.sql`DELETE FROM snapshots WHERE id <= (SELECT MAX(id) FROM snapshots) - ${MAX_SNAPSHOT_ROWS}`;
 
-      const triggered: TriggeredAlert[] = evaluateAlerts(this.listAlerts(), mids, now);
+      const triggered: TriggeredAlert[] = evaluateAlerts(alerts, mids, now);
       for (const t of triggered) this.sql`DELETE FROM alerts WHERE id = ${t.id}`;
 
       this.setState(applyPriceUpdate({ ...this.state, watchlist }, prices, triggered, now));
@@ -427,7 +442,7 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
               throw new HttpError(400, 'coins must be an array of coin symbols');
             }
             try {
-              return json({ watchlist: this.setWatchlist(body.coins) });
+              return json({ watchlist: await this.setWatchlist(body.coins) });
             } catch (err) {
               throw new HttpError(400, errorMessage(err));
             }
@@ -453,7 +468,7 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
               throw new HttpError(400, 'targetPrice must be a positive number');
             }
             try {
-              return json(this.addAlert(body.coin, body.direction, targetPrice), 201);
+              return json(await this.addAlert(body.coin, body.direction, targetPrice), 201);
             } catch (err) {
               throw new HttpError(400, errorMessage(err));
             }
@@ -471,7 +486,7 @@ export class CryptoMarketAgent extends Agent<Env, MarketAgentState> {
             throw new HttpError(400, 'coin must not be empty');
           }
           const limit = parsePositiveIntParam(q.get('limit'), 'limit', 100, 1, 1000);
-          return json(this.getSnapshots(coin, limit));
+          return json(await this.getSnapshots(coin, limit));
         }
         case 'polling': {
           if (request.method === 'POST') {

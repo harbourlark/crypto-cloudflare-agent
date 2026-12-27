@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "rootDir": ".",
+    "baseUrl": ".",
+    "paths": {
+      "crypto-cloudflare-agent/exchanges": ["./dist/exchanges.d.ts"],
+      "crypto-cloudflare-agent/analytics": ["./dist/analytics.d.ts"],
+      "crypto-cloudflare-agent/state": ["./dist/state.d.ts"]
+    }
+  },
+  "include": ["examples/**/*.ts"]
+}
